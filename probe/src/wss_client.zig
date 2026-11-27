@@ -602,17 +602,17 @@ pub fn run() !void {
     var delay_ms: u64 = 1000;
     const max_delay_ms: u64 = 60000;
     // A license rejection is recoverable, not fatal: the probe keeps retrying on
-    // a long fixed interval (a few minutes) forever, because the rejection is
-    // usually transient (e.g. the Core's license API/panel being temporarily
-    // unreachable, as when the panel host is down). It reconnects automatically
-    // once the Core accepts it again, instead of staying down until a manual
-    // restart.
-    const license_retry_ms: u64 = 5 * 60 * 1000;
+    // a fixed interval forever, because the rejection is usually transient (a
+    // licence not activated yet, the Core's license API/panel temporarily
+    // unreachable, a probe slot freeing up). The Core's check is a local
+    // in-memory flag, so a short interval is cheap, and a probe installed
+    // before the licence was activated comes online within seconds of it.
+    const license_retry_ms: u64 = 30 * 1000;
     while (platform.isRunning()) {
         const connect_start_ms = std.time.milliTimestamp();
         connectAndRun(url.host, url.port, url.path, url.tls) catch |err| {
             if (g_license_error.swap(false, .seq_cst)) {
-                std.log.err("License rejected by Core; will retry in {d} minutes.", .{license_retry_ms / 60000});
+                std.log.err("License rejected by Core; will retry in {d} seconds.", .{license_retry_ms / 1000});
                 sleepMsInterruptible(license_retry_ms);
                 delay_ms = 1000;
                 continue;
