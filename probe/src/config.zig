@@ -71,6 +71,14 @@ fn getConfigPath() []const u8 {
     return g_config_path.?;
 }
 
+/// Path of a probe state file kept next to the config file (Windows: the
+/// install folder; Linux: /var/lib/linknesis or --data-dir). Caller frees.
+pub fn statePath(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+    const cfg = getConfigPath();
+    const dir = std.fs.path.dirname(cfg) orelse ".";
+    return std.fs.path.join(allocator, &.{ dir, name });
+}
+
 pub fn load(allocator: std.mem.Allocator) !void {
     g_allocator = allocator;
     const path = getConfigPath();

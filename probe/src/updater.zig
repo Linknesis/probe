@@ -107,7 +107,12 @@ pub fn shouldUpdate() bool {
     if (g_force_update) return true;
     if (!g_auto_updates) return false;
     const cv = g_core_version orelse return false;
-    return !std.mem.eql(u8, cv, version.VERSION);
+    if (std.mem.eql(u8, cv, version.VERSION)) return false;
+    if (isHeldBack(cv)) {
+        std.log.info("Not updating to {s}: rolled back from it less than 24 h ago", .{cv});
+        return false;
+    }
+    return true;
 }
 
 pub fn scheduleUpdateRequest(force: bool) void {
@@ -288,6 +293,10 @@ pub fn handleUpdateDone() !void {
     }
 
     std.log.info("Probe update received and verified, applying from {s} to {s}", .{ state.temp_path, state.target_path });
+    if (coreVersionCopyLocked()) |to| {
+        defer g_allocator.free(to);
+        beginTrial(to);
+    }
 
     if (builtin.os.tag == .windows) {
         try applyWindowsUpdate(state.temp_path, state.target_path);
@@ -311,6 +320,10 @@ fn urlUpdateThread(ctx: *UrlUpdateCtx) void {
         return;
     };
     std.log.info("Probe update received and verified, applying from {s} to {s}", .{ ctx.temp_path, ctx.target_path });
+    if (coreVersionCopy()) |to| {
+        defer g_allocator.free(to);
+        beginTrial(to);
+    }
     if (builtin.os.tag == .windows) {
         applyWindowsUpdate(ctx.temp_path, ctx.target_path) catch |err| {
             std.log.err("Failed to apply Windows URL update: {any}", .{err});
@@ -548,9 +561,45 @@ fn applyWindowsUpdate(temp_path: []const u8, target_path: []const u8) !void {
     const install_dir = std.fs.path.dirname(target_path) orelse "C:\\Program Files\\Linknesis Probe";
     const script_path = try std.fmt.allocPrint(g_allocator, "{s}\\update.ps1", .{install_dir});
     defer g_allocator.free(script_path);
-    const script = try std.fmt.allocPrint(g_allocator, "Start-Sleep -Seconds 5\r\n" ++
+    // PowerShell single-quoted strings: a ' inside is written ''.
+    const q_temp = try std.mem.replaceOwned(u8, g_allocator, temp_path, "'", "''");
+    defer g_allocator.free(q_temp);
+    const q_target = try std.mem.replaceOwned(u8, g_allocator, target_path, "'", "''");
+    defer g_allocator.free(q_target);
+    const q_dir = try std.mem.replaceOwned(u8, g_allocator, install_dir, "'", "''");
+    defer g_allocator.free(q_dir);
+    // After installing, the script stays for up to 30 min while the new
+    // version is on trial (update-trial.json exists, see beginTrial). Task
+    // Scheduler does not restart a probe that crashes, so the script does:
+    // it restarts a stopped probe, and after 4 restarts puts the previous
+    // binary back (what the probe itself does when it gets far enough to
+    // run startupCheck).
+    const script = try std.fmt.allocPrint(g_allocator, "$ErrorActionPreference = 'SilentlyContinue'\r\n" ++
+        "Start-Sleep -Seconds 5\r\n" ++
         "Move-Item -Path '{s}' -Destination '{s}' -Force\r\n" ++
-        "Start-ScheduledTask -TaskName 'LinknesisProbe'\r\n", .{ temp_path, target_path });
+        "Start-ScheduledTask -TaskName 'LinknesisProbe'\r\n" ++
+        "$exe = '{s}'\r\n" ++
+        "$trial = Join-Path '{s}' 'update-trial.json'\r\n" ++
+        "$prev = $exe + '.previous'\r\n" ++
+        "$restarts = 0\r\n" ++
+        "$deadline = (Get-Date).AddMinutes(30)\r\n" ++
+        "while ((Get-Date) -lt $deadline -and (Test-Path $trial)) {{\r\n" ++
+        "  Start-Sleep -Seconds 30\r\n" ++
+        "  if (-not (Test-Path $trial)) {{ break }}\r\n" ++
+        "  $running = Get-CimInstance Win32_Process -Filter \"Name='linknesis-probe.exe'\" | Where-Object {{ $_.ExecutablePath -eq $exe }}\r\n" ++
+        "  if ($running) {{ continue }}\r\n" ++
+        "  if ($restarts -ge 4 -and (Test-Path $prev)) {{\r\n" ++
+        "    $t = Get-Content $trial -Raw | ConvertFrom-Json\r\n" ++
+        "    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()\r\n" ++
+        "    ('{{\"bad\":\"' + $t.to + '\",\"at\":' + $now + '}}') | Set-Content -Path (Join-Path '{s}' 'update-rollback.json') -NoNewline -Encoding ascii\r\n" ++
+        "    Remove-Item $trial -Force\r\n" ++
+        "    Copy-Item $prev $exe -Force\r\n" ++
+        "    Start-ScheduledTask -TaskName 'LinknesisProbe'\r\n" ++
+        "    break\r\n" ++
+        "  }}\r\n" ++
+        "  $restarts++\r\n" ++
+        "  Start-ScheduledTask -TaskName 'LinknesisProbe'\r\n" ++
+        "}}\r\n", .{ q_temp, q_target, q_target, q_dir, q_dir });
     defer g_allocator.free(script);
     const file = try std.fs.createFileAbsolute(script_path, .{});
     defer file.close();
@@ -589,4 +638,387 @@ fn applyWindowsUpdate(temp_path: []const u8, target_path: []const u8) !void {
 
     std.log.info("Windows probe updated, exiting to allow replacement", .{});
     std.process.exit(0);
+}
+
+// ------------------------------------------------------------------
+// Update safety net: trial + rollback, and an HTTP update check.
+//
+// Before a self-update the probe copies its own binary to
+// "<binary>.previous" and writes update-trial.json. The new version is on
+// trial until it has kept a Core-accepted connection for TRIAL_HEALTHY_SEC.
+// It rolls back to the previous binary when it has been started more than
+// TRIAL_MAX_STARTS times without getting there (crash or restart loop), or
+// when TRIAL_DEADLINE_SEC have passed and the Core's HTTP API answers (so
+// the Core is up and the new probe is what fails). A rolled-back version is
+// not installed again for ROLLBACK_HOLD_SEC (update-rollback.json).
+//
+// The HTTP check asks the Core's /api/probe-update-info every hour, and every
+// 10 minutes while there is no stable connection, so a probe whose
+// WebSocket keeps failing can still receive the fixed version.
+// ------------------------------------------------------------------
+
+const TRIAL_FILE = "update-trial.json";
+const ROLLBACK_FILE = "update-rollback.json";
+const API_PORT_FILE = "core-api-port";
+const TRIAL_HEALTHY_SEC: i64 = 5 * 60;
+const TRIAL_MAX_STARTS: i64 = 3;
+const TRIAL_DEADLINE_SEC: i64 = 20 * 60;
+const ROLLBACK_HOLD_SEC: i64 = 24 * 3600;
+const CHECK_INTERVAL_SEC: i64 = 60 * 60;
+const CHECK_TROUBLE_INTERVAL_SEC: i64 = 10 * 60;
+const STABLE_FOR_CHECK_SEC: i64 = 2 * 60;
+
+const Trial = struct {
+    from: []const u8 = "",
+    to: []const u8 = "",
+    since: i64 = 0,
+    starts: i64 = 0,
+};
+
+const Rollback = struct {
+    bad: []const u8 = "",
+    at: i64 = 0,
+};
+
+var g_rollback_mutex: std.Thread.Mutex = .{};
+var g_rollback_bad: ?[]u8 = null;
+var g_rollback_at: i64 = 0;
+var g_api_port_saved: u16 = 0;
+
+fn readStateFile(name: []const u8) ?[]u8 {
+    const path = config.statePath(g_allocator, name) catch return null;
+    defer g_allocator.free(path);
+    return std.fs.cwd().readFileAlloc(g_allocator, path, 64 * 1024) catch null;
+}
+
+fn writeStateFile(name: []const u8, data: []const u8) void {
+    const path = config.statePath(g_allocator, name) catch return;
+    defer g_allocator.free(path);
+    const tmp = std.fmt.allocPrint(g_allocator, "{s}.tmp", .{path}) catch return;
+    defer g_allocator.free(tmp);
+    const f = std.fs.cwd().createFile(tmp, .{}) catch |err| {
+        std.log.warn("Cannot write {s}: {any}", .{ name, err });
+        return;
+    };
+    f.writeAll(data) catch {
+        f.close();
+        return;
+    };
+    f.close();
+    std.fs.cwd().rename(tmp, path) catch |err| std.log.warn("Cannot save {s}: {any}", .{ name, err });
+}
+
+fn deleteStateFile(name: []const u8) void {
+    const path = config.statePath(g_allocator, name) catch return;
+    defer g_allocator.free(path);
+    std.fs.cwd().deleteFile(path) catch {};
+}
+
+fn writeTrial(t: Trial) void {
+    var list = std.ArrayList(u8){};
+    defer list.deinit(g_allocator);
+    list.print(g_allocator, "{f}", .{std.json.fmt(t, .{})}) catch return;
+    writeStateFile(TRIAL_FILE, list.items);
+}
+
+fn previousBinaryPath() ![]u8 {
+    const self_path = try std.fs.selfExePathAlloc(g_allocator);
+    defer g_allocator.free(self_path);
+    return std.fmt.allocPrint(g_allocator, "{s}.previous", .{self_path});
+}
+
+/// Called right before a downloaded update replaces this binary: keep a copy
+/// of the running binary and put the new version on trial. Failures only
+/// lose the rollback option; they never block the update.
+fn beginTrial(to_version: []const u8) void {
+    if (to_version.len == 0 or std.mem.eql(u8, to_version, version.VERSION)) return;
+    const self_path = std.fs.selfExePathAlloc(g_allocator) catch return;
+    defer g_allocator.free(self_path);
+    const prev = previousBinaryPath() catch return;
+    defer g_allocator.free(prev);
+    std.fs.copyFileAbsolute(self_path, prev, .{}) catch |err| {
+        std.log.warn("Could not keep the current binary for rollback ({any}); updating without rollback", .{err});
+        return;
+    };
+    writeTrial(.{ .from = version.VERSION, .to = to_version, .since = 0, .starts = 0 });
+    std.log.info("Update {s} -> {s}: previous binary kept for rollback", .{ version.VERSION, to_version });
+}
+
+// For callers that already hold g_update_mutex (handleUpdateDone).
+fn coreVersionCopyLocked() ?[]u8 {
+    const v = g_core_version orelse return null;
+    return g_allocator.dupe(u8, v) catch null;
+}
+
+fn coreVersionCopy() ?[]u8 {
+    g_update_mutex.lock();
+    defer g_update_mutex.unlock();
+    const v = g_core_version orelse return null;
+    return g_allocator.dupe(u8, v) catch null;
+}
+
+/// The version this probe rolled back from in the last ROLLBACK_HOLD_SEC, if
+/// any. Valid until the next call to startupCheck (only called once).
+pub fn rollbackBadVersion() ?[]const u8 {
+    g_rollback_mutex.lock();
+    defer g_rollback_mutex.unlock();
+    const bad = g_rollback_bad orelse return null;
+    if (std.time.timestamp() - g_rollback_at >= ROLLBACK_HOLD_SEC) return null;
+    return bad;
+}
+
+fn isHeldBack(core_version: []const u8) bool {
+    const bad = rollbackBadVersion() orelse return false;
+    return std.mem.eql(u8, bad, core_version);
+}
+
+/// Run once at startup, before connecting.
+pub fn startupCheck() void {
+    loadSavedApiPort();
+    if (readStateFile(ROLLBACK_FILE)) |data| {
+        defer g_allocator.free(data);
+        if (std.json.parseFromSlice(Rollback, g_allocator, data, .{ .ignore_unknown_fields = true })) |p| {
+            defer p.deinit();
+            if (std.time.timestamp() - p.value.at < ROLLBACK_HOLD_SEC and p.value.bad.len > 0) {
+                g_rollback_bad = g_allocator.dupe(u8, p.value.bad) catch null;
+                g_rollback_at = p.value.at;
+                std.log.warn("Version {s} was rolled back; it will not be installed again before 24 h", .{p.value.bad});
+            } else deleteStateFile(ROLLBACK_FILE);
+        } else |_| deleteStateFile(ROLLBACK_FILE);
+    }
+
+    const data = readStateFile(TRIAL_FILE) orelse return;
+    defer g_allocator.free(data);
+    const parsed = std.json.parseFromSlice(Trial, g_allocator, data, .{ .ignore_unknown_fields = true }) catch {
+        deleteStateFile(TRIAL_FILE);
+        return;
+    };
+    defer parsed.deinit();
+    var t = parsed.value;
+    if (!std.mem.eql(u8, t.to, version.VERSION)) {
+        // The update never took effect, or this is the restored old binary.
+        deleteStateFile(TRIAL_FILE);
+        return;
+    }
+    t.starts += 1;
+    if (t.since == 0) t.since = std.time.timestamp();
+    writeTrial(t);
+    std.log.info("Version {s} is on trial after updating from {s} (start {d})", .{ t.to, t.from, t.starts });
+    if (t.starts > TRIAL_MAX_STARTS) {
+        std.log.err("Version {s} restarted {d} times without a stable connection; rolling back to {s}", .{ t.to, t.starts - 1, t.from });
+        rollback();
+        return;
+    }
+    const since = t.since;
+    const th = std.Thread.spawn(.{}, trialThread, .{since}) catch |err| {
+        std.log.warn("Could not start the update trial monitor: {any}", .{err});
+        return;
+    };
+    th.detach();
+}
+
+fn trialThread(since: i64) void {
+    var unreachable_logged = false;
+    while (true) {
+        std.Thread.sleep(15 * std.time.ns_per_s);
+        if (@import("wss_client.zig").stableSeconds() >= TRIAL_HEALTHY_SEC) {
+            deleteStateFile(TRIAL_FILE);
+            std.log.info("Update to {s} confirmed: connection stable for {d} s", .{ version.VERSION, TRIAL_HEALTHY_SEC });
+            return;
+        }
+        if (std.time.timestamp() - since < TRIAL_DEADLINE_SEC) continue;
+        // Past the deadline: roll back only if the Core is reachable over
+        // HTTP, i.e. the Core is up and it's this version that can't connect.
+        if (fetchUpdateInfo()) |info_body| {
+            g_allocator.free(info_body);
+            std.log.err("Version {s} has not kept a stable connection in {d} min while the Core is reachable; rolling back", .{ version.VERSION, @divTrunc(TRIAL_DEADLINE_SEC, 60) });
+            rollback();
+            return;
+        } else |_| {
+            if (!unreachable_logged) {
+                std.log.warn("Update trial: the Core is not reachable over HTTP either; not rolling back (likely a network outage)", .{});
+                unreachable_logged = true;
+            }
+            std.Thread.sleep(5 * 60 * std.time.ns_per_s);
+        }
+    }
+}
+
+fn rollback() void {
+    const prev = previousBinaryPath() catch return;
+    defer g_allocator.free(prev);
+    std.fs.accessAbsolute(prev, .{}) catch {
+        std.log.err("Rollback impossible: {s} is missing", .{prev});
+        deleteStateFile(TRIAL_FILE);
+        return;
+    };
+    const self_path = std.fs.selfExePathAlloc(g_allocator) catch return;
+    defer g_allocator.free(self_path);
+
+    var list = std.ArrayList(u8){};
+    defer list.deinit(g_allocator);
+    list.print(g_allocator, "{f}", .{std.json.fmt(Rollback{ .bad = version.VERSION, .at = std.time.timestamp() }, .{})}) catch return;
+    writeStateFile(ROLLBACK_FILE, list.items);
+    deleteStateFile(TRIAL_FILE);
+
+    // Copy (not move) so the kept binary survives a failed restore attempt.
+    const tmp = std.fmt.allocPrint(g_allocator, "{s}.rollback", .{self_path}) catch return;
+    defer g_allocator.free(tmp);
+    std.fs.copyFileAbsolute(prev, tmp, .{}) catch |err| {
+        std.log.err("Rollback failed to copy {s}: {any}", .{ prev, err });
+        return;
+    };
+    std.log.warn("Rolling back from {s} to the previous binary", .{version.VERSION});
+    if (builtin.os.tag == .windows) {
+        applyWindowsUpdate(tmp, self_path) catch |err| std.log.err("Rollback failed: {any}", .{err});
+    } else {
+        applyLinuxUpdate(tmp, self_path) catch |err| std.log.err("Rollback failed: {any}", .{err});
+    }
+}
+
+fn loadSavedApiPort() void {
+    const data = readStateFile(API_PORT_FILE) orelse return;
+    defer g_allocator.free(data);
+    const port = std.fmt.parseInt(u16, std.mem.trim(u8, data, " \r\n\t"), 10) catch return;
+    if (port == 0) return;
+    g_update_mutex.lock();
+    g_api_port = port;
+    g_update_mutex.unlock();
+    g_api_port_saved = port;
+}
+
+/// Remember the Core's API port across restarts, so the HTTP check can
+/// reach a Core on a custom port even before the first `config` arrives.
+fn saveApiPort(port: u16) void {
+    if (port == 0 or port == g_api_port_saved) return;
+    var buf: [8]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "{d}", .{port}) catch return;
+    writeStateFile(API_PORT_FILE, s);
+    g_api_port_saved = port;
+}
+
+fn buildInfoUrl() ![]u8 {
+    const url = try buildUpdateUrl();
+    defer g_allocator.free(url);
+    // .../api/probe-update/<os>/<arch>?hash=... -> .../api/probe-update-info/<os>/<arch>?hash=...
+    return std.mem.replaceOwned(u8, g_allocator, url, "/api/probe-update/", "/api/probe-update-info/");
+}
+
+/// GET the Core's probe-update-info. Error if the Core did not answer with a
+/// usable 200 response. Caller frees.
+fn fetchUpdateInfo() ![]u8 {
+    const url = try buildInfoUrl();
+    defer g_allocator.free(url);
+    const argv = if (builtin.os.tag == .windows)
+        &[_][]const u8{ "curl.exe", "-fsS", "--connect-timeout", "15", "--max-time", "30", url }
+    else
+        &[_][]const u8{ "curl", "-fsS", "--connect-timeout", "15", "--max-time", "30", url };
+    var child = std.process.Child.init(argv, g_allocator);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Pipe;
+    child.create_no_window = true;
+    try child.spawn();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(g_allocator);
+    var err_out: std.ArrayList(u8) = .empty;
+    defer err_out.deinit(g_allocator);
+    child.collectOutput(g_allocator, &out, &err_out, 64 * 1024) catch |err| {
+        _ = child.kill() catch {};
+        return err;
+    };
+    const term = try child.wait();
+    switch (term) {
+        .Exited => |code| if (code != 0) return error.HttpFailed,
+        else => return error.HttpFailed,
+    }
+    return out.toOwnedSlice(g_allocator);
+}
+
+const UpdateInfo = struct {
+    version: []const u8 = "",
+    size: u64 = 0,
+    sha256: []const u8 = "",
+    auto_probe_updates_enabled: bool = false,
+};
+
+pub fn startUpdateCheckThread() void {
+    const th = std.Thread.spawn(.{}, updateCheckThread, .{}) catch |err| {
+        std.log.warn("Could not start the HTTP update check: {any}", .{err});
+        return;
+    };
+    th.detach();
+}
+
+fn updateCheckThread() void {
+    const ws = @import("wss_client.zig");
+    // First check one interval after start; a working connection updates
+    // through the normal WebSocket path long before that.
+    var last_check = std.time.timestamp();
+    var last_trouble_check: i64 = 0;
+    while (true) {
+        std.Thread.sleep(60 * std.time.ns_per_s);
+        g_update_mutex.lock();
+        const port = g_api_port;
+        g_update_mutex.unlock();
+        saveApiPort(port);
+        const now = std.time.timestamp();
+        const stable = ws.stableSeconds() >= STABLE_FOR_CHECK_SEC;
+        const due = if (stable)
+            now - last_check >= CHECK_INTERVAL_SEC
+        else
+            now - last_check >= CHECK_TROUBLE_INTERVAL_SEC and now - last_trouble_check >= CHECK_TROUBLE_INTERVAL_SEC;
+        if (!due) continue;
+        last_check = now;
+        if (!stable) last_trouble_check = now;
+        httpUpdateCheck();
+    }
+}
+
+fn httpUpdateCheck() void {
+    const body = fetchUpdateInfo() catch |err| {
+        std.log.info("HTTP update check: Core not reachable ({any})", .{err});
+        return;
+    };
+    defer g_allocator.free(body);
+    const parsed = std.json.parseFromSlice(UpdateInfo, g_allocator, body, .{ .ignore_unknown_fields = true }) catch {
+        std.log.warn("HTTP update check: unexpected answer from the Core", .{});
+        return;
+    };
+    defer parsed.deinit();
+    const info = parsed.value;
+    if (info.version.len == 0 or std.mem.eql(u8, info.version, version.VERSION)) return;
+    if (!info.auto_probe_updates_enabled) {
+        std.log.info("HTTP update check: Core has {s}, auto updates are off", .{info.version});
+        return;
+    }
+    if (isHeldBack(info.version)) {
+        std.log.info("HTTP update check: Core has {s}, held back after a rollback", .{info.version});
+        return;
+    }
+    if (info.sha256.len != 64 or info.size == 0 or info.size > 64 * 1024 * 1024) {
+        std.log.warn("HTTP update check: invalid update info from the Core", .{});
+        return;
+    }
+    if (g_url_update_in_progress.swap(true, .seq_cst)) return;
+    defer _ = g_url_update_in_progress.swap(false, .seq_cst);
+    std.log.info("HTTP update check: Core has {s}, this probe {s}; updating", .{ info.version, version.VERSION });
+
+    const self_path = std.fs.selfExePathAlloc(g_allocator) catch return;
+    defer g_allocator.free(self_path);
+    const temp_path = std.fmt.allocPrint(g_allocator, "{s}.update", .{self_path}) catch return;
+    defer g_allocator.free(temp_path);
+    std.fs.deleteFileAbsolute(temp_path) catch {};
+    var sha: [64]u8 = undefined;
+    @memcpy(&sha, info.sha256[0..64]);
+    downloadUrlUpdate(temp_path, @intCast(info.size), sha) catch |err| {
+        std.log.err("HTTP update download failed: {any}", .{err});
+        return;
+    };
+    beginTrial(info.version);
+    if (builtin.os.tag == .windows) {
+        applyWindowsUpdate(temp_path, self_path) catch |err| std.log.err("Failed to apply update: {any}", .{err});
+    } else {
+        applyLinuxUpdate(temp_path, self_path) catch |err| std.log.err("Failed to apply update: {any}", .{err});
+    }
 }

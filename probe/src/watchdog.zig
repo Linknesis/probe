@@ -45,7 +45,7 @@ fn notify(msg: []const u8) void {
     const path = g_notify_socket orelse return;
     if (path.len == 0 or path.len >= 108) return;
 
-    const fd = std.posix.socket(std.posix.AF.UNIX, std.posix.SOCK.DGRAM, 0) catch return;
+    const fd = std.posix.socket(std.posix.AF.UNIX, std.posix.SOCK.DGRAM | std.posix.SOCK.CLOEXEC, 0) catch return;
     defer std.posix.close(fd);
 
     var addr: std.posix.sockaddr.un = .{ .path = undefined };

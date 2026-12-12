@@ -35,7 +35,7 @@ fn acquirePosix() Error!void {
         @cInclude("fcntl.h");
     });
     const path = g_lock_path;
-    const fd = c.open(path, c.O_WRONLY | c.O_CREAT, @as(c.mode_t, 0o644));
+    const fd = c.open(path, c.O_WRONLY | c.O_CREAT | c.O_CLOEXEC, @as(c.mode_t, 0o644));
     if (fd < 0) {
         std.log.err("Cannot create lock file {s}", .{path});
         return error.LockFailed;
@@ -57,7 +57,9 @@ fn acquirePosix() Error!void {
 fn acquireWindows() Error!void {
     const name = comptime blk: {
         var buf: [64:0]u16 = undefined;
-        const s = "LinknesisProbe";
+        // Global\\: one probe per machine, not per logon session (a copy started
+        // as SYSTEM and one from the logon task would otherwise both run).
+        const s = "Global\\LinknesisProbe";
         for (s, 0..) |ch, i| buf[i] = ch;
         buf[s.len] = 0;
         break :blk buf;

@@ -194,6 +194,10 @@ pub fn main() !void {
     }
     debug.init();
     std.log.info("Linknesis Probe starting... UUID: {s}", .{config.get().uuid orelse "(none)"});
+    // Confirm or roll back a fresh self-update. As early as possible, so a
+    // crash in any later startup step still counts as a failed start.
+    updater.init(allocator);
+    if (!update_only) updater.startupCheck();
 
     std.log.info("Ensuring bundled iperf3 is up to date...", .{});
     iperf3_embedded.ensureBundledIperf3(allocator);
@@ -226,7 +230,8 @@ pub fn main() !void {
         };
         if (qos_thread) |t| t.detach();
     }
-    updater.init(allocator);
+    // HTTP update check, for when the WebSocket can't deliver updates.
+    if (!update_only) updater.startUpdateCheckThread();
     wss_client.init(allocator);
     platform.setupSignals();
 

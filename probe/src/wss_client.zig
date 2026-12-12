@@ -39,6 +39,87 @@ fn isSslTransientError(err_code: c_int) bool {
     return false;
 }
 
+fn createIoEvent() ?std.os.windows.HANDLE {
+    if (builtin.os.tag != .windows) return null;
+    const win = std.os.windows;
+    return win.CreateEventExW(null, null, win.CREATE_EVENT_MANUAL_RESET, win.EVENT_ALL_ACCESS) catch |err| {
+        std.log.warn("CreateEventEx for socket I/O failed: {any}", .{err});
+        return null;
+    };
+}
+
+fn prepareOverlapped(ov: *std.os.windows.OVERLAPPED, event: ?std.os.windows.HANDLE) void {
+    if (event) |e| {
+        _ = std.os.windows.ws2_32.WSAResetEvent(e);
+        ov.hEvent = e;
+    }
+}
+
+// Io.Writer for the Windows TLS socket. Same as std.net.Stream.Writer, but
+// the overlapped WSASend waits on its own event (see
+// WindowsStreamReader.event) so a completing read can't end the wait early.
+const WindowsStreamWriter = struct {
+    interface: std.Io.Writer,
+    net_stream: std.net.Stream,
+    event: ?std.os.windows.HANDLE = null,
+    err: ?anyerror = null,
+
+    const max_bufs = 16;
+
+    pub fn init(net_stream: std.net.Stream, buffer: []u8) WindowsStreamWriter {
+        return .{
+            .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer },
+            .net_stream = net_stream,
+            .event = createIoEvent(),
+        };
+    }
+
+    pub fn deinit(w: *WindowsStreamWriter) void {
+        if (w.event) |e| std.os.windows.CloseHandle(e);
+        w.event = null;
+    }
+
+    fn addBuf(v: []std.os.windows.ws2_32.WSABUF, i: *usize, bytes: []const u8) void {
+        if (bytes.len == 0 or i.* >= v.len) return;
+        const len: u32 = @intCast(@min(bytes.len, std.math.maxInt(u32)));
+        v[i.*] = .{ .buf = @constCast(bytes.ptr), .len = len };
+        i.* += 1;
+    }
+
+    fn drain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const w: *WindowsStreamWriter = @alignCast(@fieldParentPtr("interface", io_w));
+        const win = std.os.windows;
+        var iovecs: [max_bufs]win.ws2_32.WSABUF = undefined;
+        var len: usize = 0;
+        addBuf(&iovecs, &len, io_w.buffered());
+        for (data[0 .. data.len - 1]) |bytes| addBuf(&iovecs, &len, bytes);
+        const pattern = data[data.len - 1];
+        var k: usize = 0;
+        while (k < splat and len < iovecs.len) : (k += 1) addBuf(&iovecs, &len, pattern);
+        if (len == 0) return 0;
+
+        var n: u32 = undefined;
+        var overlapped: win.OVERLAPPED = std.mem.zeroes(win.OVERLAPPED);
+        prepareOverlapped(&overlapped, w.event);
+        if (win.ws2_32.WSASend(w.net_stream.handle, &iovecs, @intCast(len), &n, 0, &overlapped, null) == win.ws2_32.SOCKET_ERROR) {
+            switch (win.ws2_32.WSAGetLastError()) {
+                .WSA_IO_PENDING => {
+                    var result_flags: u32 = undefined;
+                    if (win.ws2_32.WSAGetOverlappedResult(w.net_stream.handle, &overlapped, &n, win.TRUE, &result_flags) == win.FALSE) {
+                        w.err = error.InputOutput;
+                        return error.WriteFailed;
+                    }
+                },
+                else => {
+                    w.err = error.InputOutput;
+                    return error.WriteFailed;
+                },
+            }
+        }
+        return io_w.consume(n);
+    }
+};
+
 // Custom Io.Reader for Windows that reads directly into the buffer,
 // avoiding the bug where std.net.Stream.Reader.stream() uses the writer
 // parameter which is passed as undefined by std.Io.Reader.fill().
@@ -46,6 +127,12 @@ const WindowsStreamReader = struct {
     interface_state: std.Io.Reader,
     net_stream: std.net.Stream,
     error_state: ?std.net.Stream.ReadError = null,
+    // Own event for the overlapped WSARecv. With hEvent null,
+    // WSAGetOverlappedResult waits on the socket handle, which is also
+    // signalled when a send on another thread completes: a read could then
+    // return "not finished" and drop the connection. Busy sending (a long
+    // MTR) made that frequent enough to keep the probe offline.
+    event: ?std.os.windows.HANDLE = null,
 
     pub fn init(net_stream: std.net.Stream, buffer: []u8) WindowsStreamReader {
         return .{
@@ -60,7 +147,13 @@ const WindowsStreamReader = struct {
             },
             .net_stream = net_stream,
             .error_state = null,
+            .event = createIoEvent(),
         };
+    }
+
+    pub fn deinit(r: *WindowsStreamReader) void {
+        if (r.event) |e| std.os.windows.CloseHandle(e);
+        r.event = null;
     }
 
     pub fn interface(r: *WindowsStreamReader) *std.Io.Reader {
@@ -81,6 +174,7 @@ const WindowsStreamReader = struct {
         const win = std.os.windows;
         var flags: u32 = 0;
         var overlapped: win.OVERLAPPED = std.mem.zeroes(win.OVERLAPPED);
+        prepareOverlapped(&overlapped, r.event);
         var n: u32 = undefined;
         var wsabuf = win.ws2_32.WSABUF{ .buf = buf.ptr, .len = @intCast(buf.len) };
 
@@ -144,6 +238,7 @@ const WindowsStreamReader = struct {
         const win = std.os.windows;
         var flags: u32 = 0;
         var overlapped: win.OVERLAPPED = std.mem.zeroes(win.OVERLAPPED);
+        prepareOverlapped(&overlapped, r.event);
         var n: u32 = undefined;
 
         if (win.ws2_32.WSARecv(
@@ -273,10 +368,16 @@ const WindowsTlsState = struct {
         tls_write: [TlsClient.min_buffer_len]u8,
     },
     stream_reader: WindowsStreamReader,
-    stream_writer: std.net.Stream.Writer,
+    stream_writer: WindowsStreamWriter,
     tls_client: TlsClient,
 };
 var g_windows_tls_state: ?*WindowsTlsState = null;
+
+fn destroyWindowsTlsState(state: *WindowsTlsState) void {
+    state.stream_reader.deinit();
+    state.stream_writer.deinit();
+    g_allocator.destroy(state);
+}
 
 var g_connected: bool = false;
 var g_connected_mutex: std.Thread.Mutex = .{};
@@ -290,6 +391,16 @@ var g_connected_mutex: std.Thread.Mutex = .{};
 // long-enough true outage lets all of them observe isConnected()==false at
 // once.
 var g_connection_generation = std.atomic.Value(u64).init(0);
+// When the current connection got the Core's `config` message (the Core
+// accepted this probe), 0 while not connected. stableSeconds() tells the
+// updater whether a freshly updated probe really works.
+var g_config_received_at = std.atomic.Value(i64).init(0);
+
+pub fn stableSeconds() i64 {
+    const at = g_config_received_at.load(.seq_cst);
+    if (at == 0 or !isConnected()) return 0;
+    return @max(0, std.time.timestamp() - at);
+}
 var g_last_message_time: i64 = 0;
 var g_session_id: ?[]u8 = null;
 // Mutex that serializes closing of the underlying TCP socket. The watchdog
@@ -671,6 +782,7 @@ fn connectAndRun(host: []const u8, port: u16, path: []const u8, use_tls: bool) !
         g_connected_mutex.lock();
         g_connected = false;
         g_connected_mutex.unlock();
+        g_config_received_at.store(0, .seq_cst);
         if (builtin.os.tag == .linux and g_ssl != null) {
             _ = c.SSL_shutdown(g_ssl.?);
             c.SSL_free(g_ssl.?);
@@ -679,7 +791,7 @@ fn connectAndRun(host: []const u8, port: u16, path: []const u8, use_tls: bool) !
         if (builtin.os.tag == .windows and g_windows_tls_state != null) {
             // std.crypto.tls.Client does not have an explicit close method.
             // Closing the underlying TCP stream is sufficient.
-            g_allocator.destroy(g_windows_tls_state.?);
+            destroyWindowsTlsState(g_windows_tls_state.?);
             g_windows_tls_state = null;
         }
         // Coordinate with the watchdog so we do not double-close the socket.
@@ -707,6 +819,11 @@ fn connectAndRun(host: []const u8, port: u16, path: []const u8, use_tls: bool) !
 
     var transport: Transport = .{ .ssl = null, .windows_tls = null, .raw = if (use_tls) null else tcp_stream };
     var windows_state: ?*WindowsTlsState = null;
+    // A state that was never published (handshake or hello failed) is not
+    // freed by the cleanup above, which only sees g_windows_tls_state.
+    defer if (builtin.os.tag == .windows and !transport_published) {
+        if (windows_state) |st| destroyWindowsTlsState(st);
+    };
 
     if (use_tls and builtin.os.tag == .linux) {
         const ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.OpenSSLError;
@@ -783,7 +900,9 @@ fn connectAndRun(host: []const u8, port: u16, path: []const u8, use_tls: bool) !
         errdefer g_allocator.destroy(state);
 
         state.stream_reader = WindowsStreamReader.init(tcp_stream, &state.buffers.stream_read);
-        state.stream_writer = tcp_stream.writer(&state.buffers.stream_write);
+        errdefer state.stream_reader.deinit();
+        state.stream_writer = WindowsStreamWriter.init(tcp_stream, &state.buffers.stream_write);
+        errdefer state.stream_writer.deinit();
 
         std.log.debug("TLS init start", .{});
         state.tls_client = TlsClient.init(state.stream_reader.interface(), &state.stream_writer.interface, .{
@@ -943,6 +1062,12 @@ fn connectAndRun(host: []const u8, port: u16, path: []const u8, use_tls: bool) !
     // overwrites a label an admin has since set/changed via the GUI.
     if (config.getLabel()) |lbl| {
         try hello_root.put(try g_allocator.dupe(u8, "label"), .{ .string = try g_allocator.dupe(u8, lbl) });
+    }
+    // Tells the Core this probe undid a self-update in the last 24 h.
+    if (updater.rollbackBadVersion()) |bad| {
+        var rb = std.json.ObjectMap.init(g_allocator);
+        try rb.put(try g_allocator.dupe(u8, "bad"), .{ .string = try g_allocator.dupe(u8, bad) });
+        try hello_root.put(try g_allocator.dupe(u8, "update_rollback"), .{ .object = rb });
     }
     // active_tests.items is already a JSON array string; parse it back to a
     // Value. parseFromSlice's Parsed(Value) is arena-backed, so its .value
@@ -1245,7 +1370,7 @@ pub fn closeTcpStream() void {
         g_ssl = null;
     }
     if (builtin.os.tag == .windows and g_windows_tls_state != null) {
-        g_allocator.destroy(g_windows_tls_state.?);
+        destroyWindowsTlsState(g_windows_tls_state.?);
         g_windows_tls_state = null;
     }
 }
@@ -1671,6 +1796,7 @@ fn handleMessage(msg: []const u8, _: *bool, t: Transport) !void {
         // compatible with a not-yet-updated Core.
         const api_port = parsePort(parsed.value.object.get("api_port")) orelse 4480;
         updater.onConfig(core_version, auto_updates, api_port);
+        g_config_received_at.store(std.time.timestamp(), .seq_cst);
         if (updater.shouldUpdate()) {
             updater.scheduleUpdateRequest(updater.isForceUpdate());
         }
