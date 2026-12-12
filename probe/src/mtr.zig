@@ -145,6 +145,12 @@ fn putStringMtr(pa: std.mem.Allocator, root: *std.json.ObjectMap, key: []const u
 }
 
 fn sendTestError(test_id: []const u8, reason: []const u8) void {
+    sendTestErrorEx(test_id, reason, false);
+}
+
+/// permanent: retrying cannot help (the name does not exist, no route), so the
+/// Core fails the test at once instead of retrying.
+fn sendTestErrorEx(test_id: []const u8, reason: []const u8, permanent: bool) void {
     const pa = std.heap.page_allocator;
     var root = std.json.ObjectMap.init(pa);
     defer {
@@ -162,6 +168,7 @@ fn sendTestError(test_id: []const u8, reason: []const u8) void {
     putStringMtr(pa, &root, "test_id", test_id);
     putStringMtr(pa, &root, "probe_uuid", config.get().uuid.?);
     putStringMtr(pa, &root, "error", reason);
+    if (permanent) root.put(pa.dupe(u8, "permanent") catch return, .{ .bool = true }) catch return;
     var list = std.ArrayList(u8){};
     defer list.deinit(pa);
     const root_value: std.json.Value = .{ .object = root };
@@ -170,7 +177,38 @@ fn sendTestError(test_id: []const u8, reason: []const u8) void {
     wss_client.sendJson(list.items);
 }
 
-pub fn run(test_id: []const u8, target: []const u8, counts_in: i64, _: bool, _: bool, protocol: ?[]const u8, port: ?u16, no_dns: bool, first_ttl: ?u8, max_ttl: ?u8, interval_sec_in: i64, resumed: bool) void {
+/// False when the system has no route to `addr` (typically an IPv6 target on
+/// a host without IPv6). Connecting a UDP socket sends nothing; it only asks
+/// the routing table. A host whose only IPv6 addresses are private (fc00::/7)
+/// or link-local, with no public IPv6 found by IP discovery, has no IPv6
+/// internet either, even when a router advertises a default route (common on
+/// virtual machines). Anything inconclusive counts as "has a route".
+pub fn hasRouteTo(addr: std.net.Address) bool {
+    const sock = std.posix.socket(addr.any.family, std.posix.SOCK.DGRAM, 0) catch |err| return err != error.AddressFamilyNotSupported;
+    defer if (@import("builtin").os.tag == .windows) {
+        _ = std.os.windows.ws2_32.closesocket(sock);
+    } else {
+        std.posix.close(sock);
+    };
+    var a = addr;
+    a.setPort(33434);
+    std.posix.connect(sock, &a.any, a.getOsSockLen()) catch |err| switch (err) {
+        error.NetworkUnreachable, error.AddressNotAvailable, error.AddressFamilyNotSupported => return false,
+        else => return true,
+    };
+    if (addr.any.family != std.posix.AF.INET6 or wss_client.hasPublicIpv6()) return true;
+    const dst = addr.in6.sa.addr;
+    if (dst[0] & 0xe0 != 0x20) return true; // only global unicast targets (2000::/3)
+    var local: std.net.Address = undefined;
+    var len: std.posix.socklen_t = @sizeOf(std.net.Address);
+    std.posix.getsockname(sock, &local.any, &len) catch return true;
+    if (local.any.family != std.posix.AF.INET6) return true;
+    const src = local.in6.sa.addr;
+    const private_src = (src[0] & 0xfe) == 0xfc or (src[0] == 0xfe and (src[1] & 0xc0) == 0x80);
+    return !private_src;
+}
+
+pub fn run(test_id: []const u8, target: []const u8, counts_in: i64, _: bool, _: bool, protocol: ?[]const u8, port: ?u16, no_dns: bool, first_ttl: ?u8, max_ttl: ?u8, interval_sec_in: i64, resumed: bool, fresh: bool) void {
     const counts = if (counts_in < 0 or counts_in > 100000) 30 else counts_in;
     const interval_sec = if (interval_sec_in < 1 or interval_sec_in > 300) 1 else interval_sec_in;
     std.log.info("MTR run start test_id={s} target={s} counts={d} resumed={} interval={d} proto={?s} port={?d} no_dns={} first_ttl={?d} max_ttl={?d}", .{ test_id, target, counts, resumed, interval_sec, protocol, port, no_dns, first_ttl, max_ttl });
@@ -188,17 +226,40 @@ pub fn run(test_id: []const u8, target: []const u8, counts_in: i64, _: bool, _: 
     const addr = std.net.Address.parseIp4(target, 0) catch blk: {
         const list = std.net.getAddressList(g_allocator, target, 0) catch |err| {
             std.log.err("MTR DNS resolution failed for target={s}: {any}", .{ target, err });
-            sendTestError(test_id, "DNS resolution failed");
+            // "No such name" will not change on a retry; a DNS server that
+            // failed or timed out might answer next time. Only the first
+            // start of a new test fails at once: a long test restarted after
+            // a reconnect keeps the Core's retries.
+            const permanent = err == error.UnknownHostName and fresh;
+            var buf: [400]u8 = undefined;
+            const reason = std.fmt.bufPrint(&buf, "Could not resolve '{s}'{s}", .{ target, if (permanent) ": no such host name" else ": DNS lookup failed" }) catch "Could not resolve the target";
+            sendTestErrorEx(test_id, reason, permanent);
             return;
         };
         defer list.deinit();
         if (list.addrs.len == 0) {
             std.log.err("MTR DNS resolution returned no addresses for target={s}", .{target});
-            sendTestError(test_id, "DNS resolution returned no addresses");
+            var buf: [400]u8 = undefined;
+            const reason = std.fmt.bufPrint(&buf, "Could not resolve '{s}': no addresses", .{target}) catch "Could not resolve the target";
+            sendTestErrorEx(test_id, reason, fresh);
             return;
         }
         break :blk list.addrs[0];
     };
+
+    // Only for the first start of a new test: a long test restarted after a
+    // reconnect keeps running through a lost route, where its all-lost
+    // cycles are the record of the outage.
+    if (fresh and !hasRouteTo(addr)) {
+        std.log.err("MTR no route to target={s}", .{target});
+        var buf: [400]u8 = undefined;
+        const reason = if (addr.any.family == std.posix.AF.INET6)
+            std.fmt.bufPrint(&buf, "This probe has no IPv6 connectivity: no route to {s}", .{target}) catch "This probe has no IPv6 connectivity"
+        else
+            std.fmt.bufPrint(&buf, "This probe has no route to {s}", .{target}) catch "This probe has no route to the target";
+        sendTestErrorEx(test_id, reason, true);
+        return;
+    }
 
     const proto = protocol orelse "icmp";
     const ft = first_ttl orelse 1;

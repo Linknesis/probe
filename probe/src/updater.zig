@@ -909,10 +909,27 @@ fn buildInfoUrl() ![]u8 {
 fn fetchUpdateInfo() ![]u8 {
     const url = try buildInfoUrl();
     defer g_allocator.free(url);
-    const argv = if (builtin.os.tag == .windows)
-        &[_][]const u8{ "curl.exe", "-fsS", "--connect-timeout", "15", "--max-time", "30", url }
-    else
-        &[_][]const u8{ "curl", "-fsS", "--connect-timeout", "15", "--max-time", "30", url };
+    // curl first; without it (Windows Server 2016, older Windows 10, minimal
+    // Linux) PowerShell or wget, as the binary download does.
+    const curl = if (builtin.os.tag == .windows) "curl.exe" else "curl";
+    if (runCapture(&[_][]const u8{ curl, "-fsS", "--connect-timeout", "15", "--max-time", "30", url })) |body| {
+        return body;
+    } else |err| {
+        if (err != error.FileNotFound) return err;
+    }
+    if (builtin.os.tag == .windows) {
+        const quoted = try std.mem.replaceOwned(u8, g_allocator, url, "'", "''");
+        defer g_allocator.free(quoted);
+        const script = try std.fmt.allocPrint(g_allocator, "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Console]::Out.Write((Invoke-WebRequest -Uri '{s}' -UseBasicParsing -TimeoutSec 30).Content)", .{quoted});
+        defer g_allocator.free(script);
+        return runCapture(&[_][]const u8{ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script });
+    }
+    return runCapture(&[_][]const u8{ "wget", "-q", "-T", "30", "-O", "-", url });
+}
+
+/// Run a command and return its stdout. error.FileNotFound when the program
+/// does not exist, error.HttpFailed when it exits with an error. Caller frees.
+fn runCapture(argv: []const []const u8) ![]u8 {
     var child = std.process.Child.init(argv, g_allocator);
     child.stdin_behavior = .Ignore;
     child.stdout_behavior = .Pipe;

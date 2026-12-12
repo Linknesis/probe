@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config.zig");
 const wss_client = @import("wss_client.zig");
+const mtr = @import("mtr.zig");
 const windows_qos = @import("windows_qos.zig");
 
 const win = std.os.windows;
@@ -396,7 +397,43 @@ fn resolveIperf3Path(allocator: std.mem.Allocator) ?[]u8 {
     return allocator.dupe(u8, "iperf3") catch null;
 }
 
-pub fn run(test_id: []const u8, target: []const u8, duration: i64, reverse: bool, bidir: bool, parallel: i64, bandwidth: ?[]const u8, dscp: ?[]const u8, zerocopy: bool, server_mode: bool, server_port: u16, protocol: ?[]const u8, client_port: ?u16, interval: i64, omit: i64, report_to_test_id: ?[]const u8, skip_test_results: bool, ipv6: bool) void {
+const HostPort = struct { host: []const u8, port: ?[]const u8 };
+
+/// Split a client target into host and optional port: "1.2.3.4:5201",
+/// "host.example:5201", "[2001:db8::1]:5201". A bare IPv6 literal has several
+/// colons that belong to the address, so only a single colon (or brackets)
+/// marks a port.
+fn splitHostPort(target: []const u8) HostPort {
+    if (std.mem.startsWith(u8, target, "[")) {
+        if (std.mem.indexOf(u8, target, "]")) |end| {
+            const port: ?[]const u8 = if (end + 1 < target.len and target[end + 1] == ':') target[end + 2 ..] else null;
+            return .{ .host = target[1..end], .port = port };
+        }
+        return .{ .host = target, .port = null };
+    }
+    if (std.mem.count(u8, target, ":") == 1) {
+        const sep = std.mem.indexOf(u8, target, ":").?;
+        return .{ .host = target[0..sep], .port = target[sep + 1 ..] };
+    }
+    return .{ .host = target, .port = null };
+}
+
+test "splitHostPort" {
+    const a = splitHostPort("151.245.139.110:5201");
+    try std.testing.expectEqualStrings("151.245.139.110", a.host);
+    try std.testing.expectEqualStrings("5201", a.port.?);
+    const b = splitHostPort("[2001:db8::1]:5201");
+    try std.testing.expectEqualStrings("2001:db8::1", b.host);
+    try std.testing.expectEqualStrings("5201", b.port.?);
+    const c = splitHostPort("2001:db8::1");
+    try std.testing.expectEqualStrings("2001:db8::1", c.host);
+    try std.testing.expect(c.port == null);
+    const d = splitHostPort("example.com");
+    try std.testing.expectEqualStrings("example.com", d.host);
+    try std.testing.expect(d.port == null);
+}
+
+pub fn run(test_id: []const u8, target: []const u8, duration: i64, reverse: bool, bidir: bool, parallel: i64, bandwidth: ?[]const u8, dscp: ?[]const u8, zerocopy: bool, server_mode: bool, server_port: u16, protocol: ?[]const u8, client_port: ?u16, interval: i64, omit: i64, report_to_test_id: ?[]const u8, skip_test_results: bool, ipv6: bool, fresh: bool) void {
     std.log.info("iperf3_runner.run start test_id={s} target={s} duration={d} omit={d} server={} report_to={?s} skip={} ipv6={}", .{ test_id, target, duration, omit, server_mode, report_to_test_id, skip_test_results, ipv6 });
     const pa = std.heap.page_allocator;
     // This runner owns the page_allocator copies handed to it by
@@ -410,6 +447,38 @@ pub fn run(test_id: []const u8, target: []const u8, duration: i64, reverse: bool
         if (dscp) |d| pa.free(d);
         if (protocol) |p| pa.free(p);
         if (report_to_test_id) |r| pa.free(r);
+    }
+
+    // First start of a new client test: a host name that does not exist is
+    // reported plainly and at once (iperf3's own message for it varies by
+    // build, e.g. "Resource temporarily unavailable"), and the Core does not
+    // retry it. Restarts of a running test keep the Core's retries.
+    if (fresh and !server_mode) {
+        const check_host = splitHostPort(target).host;
+        if (std.net.Address.parseIp(check_host, 0)) |a| {
+            if (!mtr.hasRouteTo(a)) {
+                var buf: [400]u8 = undefined;
+                const reason = if (a.any.family == std.posix.AF.INET6)
+                    std.fmt.bufPrint(&buf, "This probe has no IPv6 connectivity: no route to {s}", .{check_host}) catch "This probe has no IPv6 connectivity"
+                else
+                    std.fmt.bufPrint(&buf, "This probe has no route to {s}", .{check_host}) catch "This probe has no route to the target";
+                std.log.err("iperf3_runner: {s}", .{reason});
+                sendTestErrorEx(test_id, reason, true);
+                return;
+            }
+        } else |_| {
+            if (std.net.getAddressList(pa, check_host, 0)) |list| {
+                list.deinit();
+            } else |err| {
+                if (err == error.UnknownHostName) {
+                    var buf: [400]u8 = undefined;
+                    const reason = std.fmt.bufPrint(&buf, "Could not resolve '{s}': no such host name", .{check_host}) catch "Could not resolve the target: no such host name";
+                    std.log.err("iperf3_runner: {s}", .{reason});
+                    sendTestErrorEx(test_id, reason, true);
+                    return;
+                }
+            }
+        }
     }
 
     // Build argv
@@ -474,34 +543,9 @@ pub fn run(test_id: []const u8, target: []const u8, duration: i64, reverse: bool
     } else {
         if (ipv6) argv.append(pa, "-6") catch return;
         argv.append(pa, "-c") catch return;
-        // Split target into host and optional port (e.g. 1.2.3.4:5201 or [2001:db8::1]:5201)
-        var host: []const u8 = target;
-        var port_from_target: ?[]const u8 = null;
-        if (std.mem.startsWith(u8, target, "[")) {
-            const bracket_end = std.mem.indexOf(u8, target, "]");
-            if (bracket_end) |end| {
-                host = target[1..end];
-                if (end + 1 < target.len and target[end + 1] == ':') {
-                    port_from_target = target[end + 2 ..];
-                }
-            }
-        } else {
-            // A bare (unbracketed) IPv6 literal like "2001:db8::1" contains
-            // multiple colons that are part of the address itself, not a
-            // port separator -- splitting at the *first* one (as if it were
-            // "host:port") produced garbage like host="2001" port="db8::1".
-            // A hostname or IPv4 address can only ever contain at most one
-            // colon (the port separator), so only split when there's
-            // exactly one; a multi-colon target with no brackets is treated
-            // as the whole string being the host, with no port (matching
-            // the convention that specifying a port alongside an IPv6
-            // literal requires brackets).
-            if (std.mem.count(u8, target, ":") == 1) {
-                const host_port_sep = std.mem.indexOf(u8, target, ":").?;
-                host = target[0..host_port_sep];
-                port_from_target = target[host_port_sep + 1 ..];
-            }
-        }
+        const hp = splitHostPort(target);
+        const host = hp.host;
+        const port_from_target = hp.port;
         argv.append(pa, host) catch return;
 
         if (client_port) |cp| {
@@ -967,12 +1011,18 @@ fn sendTestComplete(test_id: []const u8) void {
 }
 
 fn sendTestError(test_id: []const u8, reason: []const u8) void {
+    sendTestErrorEx(test_id, reason, false);
+}
+
+/// permanent: retrying cannot help, so the Core fails the test at once.
+fn sendTestErrorEx(test_id: []const u8, reason: []const u8, permanent: bool) void {
     var root = std.json.ObjectMap.init(g_allocator);
     defer freeRoot(&root);
     putString(&root, "type", "test_error");
     putString(&root, "test_id", test_id);
     putString(&root, "probe_uuid", config.get().uuid.?);
     putString(&root, "error", reason);
+    if (permanent) root.put(g_allocator.dupe(u8, "permanent") catch return, .{ .bool = true }) catch return;
     std.log.info("Sending test_error", .{});
     sendJsonValue(.{ .object = root });
 }

@@ -391,6 +391,14 @@ var g_connected_mutex: std.Thread.Mutex = .{};
 // long-enough true outage lets all of them observe isConnected()==false at
 // once.
 var g_connection_generation = std.atomic.Value(u64).init(0);
+// Whether public IP discovery found a public IPv6 address for this host.
+// Starts true (unknown): only a completed discovery can rule IPv6 out.
+var g_has_public_ipv6 = std.atomic.Value(bool).init(true);
+
+pub fn hasPublicIpv6() bool {
+    return g_has_public_ipv6.load(.acquire);
+}
+
 // When the current connection got the Core's `config` message (the Core
 // accepted this probe), 0 while not connected. stableSeconds() tells the
 // updater whether a freshly updated probe really works.
@@ -1024,6 +1032,8 @@ fn connectAndRun(host: []const u8, port: u16, path: []const u8, use_tls: bool) !
         g_cached_ipv6 = if (ipv6) |v| try g_allocator.dupe(u8, v) else null;
         g_cached_timestamp = if (ipv4 != null or ipv6 != null) now else 0;
     }
+    // Only a discovery that answered at all says anything about IPv6.
+    if (ipv4 != null or ipv6 != null) g_has_public_ipv6.store(ipv6 != null and ipv6.?.len > 0, .release);
     defer {
         if (ipv4) |v| g_allocator.free(v);
         if (ipv6) |v| g_allocator.free(v);
@@ -1661,6 +1671,8 @@ fn handleMessage(msg: []const u8, _: *bool, t: Transport) !void {
         var max_ttl: ?u8 = null;
         var ipv6: bool = false;
         ipv6 = jsonBool(parsed.value.object.get("ipv6"), false);
+        // First start of a new test (not a retry, resume or restart).
+        const fresh = jsonBool(parsed.value.object.get("fresh"), false);
         if (params) |p| {
             if (p != .object) return;
             if (jsonInteger(p.object.get("duration"))) |d| duration = d;
@@ -1710,7 +1722,7 @@ fn handleMessage(msg: []const u8, _: *bool, t: Transport) !void {
         if (std.mem.eql(u8, test_type, "throughput") or std.mem.eql(u8, test_type, "iperf3")) {
             iperf3_runner.stopForRestart(test_id); // stop any existing instance first
             // iperf3_runner.run takes ownership of all six copies and frees them.
-            const thread = std.Thread.spawn(.{}, iperf3_runner.run, .{ test_id_copy, target_copy, duration, reverse, bidir, parallel, bw_copy, ds_copy, zerocopy, server_mode, server_port, proto_copy, client_port, interval, omit, report_copy, skip_test_results, ipv6 }) catch |err| {
+            const thread = std.Thread.spawn(.{}, iperf3_runner.run, .{ test_id_copy, target_copy, duration, reverse, bidir, parallel, bw_copy, ds_copy, zerocopy, server_mode, server_port, proto_copy, client_port, interval, omit, report_copy, skip_test_results, ipv6, fresh }) catch |err| {
                 std.log.err("Failed to spawn iperf3 runner for {s}: {any}", .{ test_id, err });
                 // stopForRestart's generation pre-bump suppresses the killed
                 // run's own test_complete, so the Core must be told the test
@@ -1731,7 +1743,7 @@ fn handleMessage(msg: []const u8, _: *bool, t: Transport) !void {
             // frees them; it does not take bandwidth/dscp/report, so free those
             // here (they are normally null for MTR, but free unconditionally to
             // avoid leaking if a caller ever sets them).
-            const thread = std.Thread.spawn(.{}, mtr.run, .{ test_id_copy, target_copy, counts, reverse, bidir, proto_copy, client_port, no_dns, first_ttl, max_ttl, interval, resumed }) catch |err| {
+            const thread = std.Thread.spawn(.{}, mtr.run, .{ test_id_copy, target_copy, counts, reverse, bidir, proto_copy, client_port, no_dns, first_ttl, max_ttl, interval, resumed, fresh }) catch |err| {
                 std.log.err("Failed to spawn MTR runner for {s}: {any}", .{ test_id, err });
                 // Same guard as the iperf3 branch above: with no replacement
                 // thread there is nobody left to report completion, so tell
