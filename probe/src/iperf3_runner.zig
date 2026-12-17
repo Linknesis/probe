@@ -344,7 +344,7 @@ fn isEarlyServerError(line: []const u8) bool {
 /// if the shape doesn't match what's expected (still more useful than a fixed
 /// generic string). Returns null only on allocation failure.
 fn extractIperf3ErrorReason(allocator: std.mem.Allocator, line: []const u8) ?[]u8 {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{ .duplicate_field_behavior = .use_last }) catch {
         return allocator.dupe(u8, line) catch null;
     };
     defer parsed.deinit();
@@ -753,12 +753,40 @@ fn runProcess(pa: std.mem.Allocator, test_id: []const u8, argv: std.ArrayList([]
     const generation = nextGenerationLocked(test_id);
     // g_active_pids owns its key too, freed by removeActiveIfGenerationLocked
     // or stop(); the caller's test_id slice is freed by run()'s defer.
+    // Two starts of one test close together: the newer process replaces the
+    // older one, which is stopped, so only one process reports for the test.
+    var replaced_handle: ?ProcessHandle = null;
     if (g_allocator.dupe(u8, test_id)) |key| {
-        g_active_pids.put(key, .{ .handle = handle, .generation = generation }) catch {
+        if (g_active_pids.fetchPut(key, .{ .handle = handle, .generation = generation })) |old_kv| {
+            if (old_kv) |old| {
+                // The map keeps its existing key.
+                g_allocator.free(key);
+                replaced_handle = old.value.handle;
+                // Its exit is a stop, not a failure of the test.
+                if (g_stopped_tests.getOrPut(test_id)) |gop| {
+                    if (gop.found_existing) {
+                        gop.value_ptr.* = old.value.generation;
+                    } else if (g_allocator.dupe(u8, test_id)) |k| {
+                        gop.key_ptr.* = k;
+                        gop.value_ptr.* = old.value.generation;
+                    } else |_| {
+                        _ = g_stopped_tests.remove(test_id);
+                    }
+                } else |_| {}
+            }
+        } else |_| {
             g_allocator.free(key);
-        };
+        }
     } else |_| {}
     g_mutex.unlock();
+    if (replaced_handle) |old_handle| {
+        std.log.warn("iperf3 {s}: a newer run replaced a running one; stopping the older process", .{test_id});
+        if (@import("builtin").os.tag == .windows) {
+            _ = std.os.windows.kernel32.TerminateProcess(old_handle, 1);
+        } else {
+            std.posix.kill(old_handle, std.posix.SIG.TERM) catch {};
+        }
+    }
 
     // Captured on a background thread for the life of the child; both the
     // server-readiness watcher and the post-exit reason selection below
@@ -973,7 +1001,7 @@ fn freeRoot(root: *std.json.ObjectMap) void {
 
 fn sendTestResult(test_id: []const u8, line: []const u8, report_to_test_id: ?[]const u8) void {
     const effective_test_id = report_to_test_id orelse test_id;
-    const data_parsed = std.json.parseFromSlice(std.json.Value, g_allocator, line, .{}) catch {
+    const data_parsed = std.json.parseFromSlice(std.json.Value, g_allocator, line, .{ .duplicate_field_behavior = .use_last }) catch {
         std.log.err("Failed to parse iperf3 line as JSON", .{});
         return;
     };
@@ -1203,4 +1231,13 @@ test "stderrReasonCopy: null when nothing captured yet, first non-empty trimmed 
 
 test {
     _ = windows_qos;
+}
+
+test "iperf3 lines with a duplicate key still parse (UDP server start event)" {
+    // iperf3 3.18 prints "target_bitrate" twice in a UDP server's start event.
+    const r = extractIperf3ErrorReason(std.testing.allocator,
+        \\{"event":"error","data":"first","data":"interrupt - the server has terminated"}
+    ) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(r);
+    try std.testing.expectEqualStrings("interrupt - the server has terminated", r);
 }

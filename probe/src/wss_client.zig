@@ -668,7 +668,7 @@ fn connectionWatchdog(generation: u64) void {
             g_connected_mutex.lock();
             g_connected = false;
             g_connected_mutex.unlock();
-            closeSocketForReconnect();
+            closeSocketForReconnect(.shutdown_only);
             std.log.info("Watchdog closed socket, main loop should exit and reconnect", .{});
             break;
         }
@@ -698,10 +698,36 @@ fn pingSender(generation: u64) void {
     }
 }
 
+// Last time the main (connection) loop made progress. The systemd watchdog
+// stops reporting the probe as alive if this stops moving, so a stuck main
+// thread is restarted instead of hanging forever. 0 = loop not started yet.
+var g_main_alive_ms = std.atomic.Value(i64).init(0);
+
+pub fn mainAliveMs() i64 {
+    return g_main_alive_ms.load(.monotonic);
+}
+
+/// Milliseconds of a clock that wall-clock steps (NTP, VM resume) do not
+/// move, so the stall check cannot fire on a clock jump.
+pub fn monotonicMs() i64 {
+    if (builtin.os.tag == .linux) {
+        const ts = std.posix.clock_gettime(.MONOTONIC) catch return std.time.milliTimestamp();
+        return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
+    }
+    return std.time.milliTimestamp();
+}
+
+/// Marks the main thread as making progress. Also called by slow steps of
+/// the connect path (public IP lookup), so they never read as a stall.
+pub fn touchMainAlive() void {
+    g_main_alive_ms.store(monotonicMs(), .monotonic);
+}
+
 fn sleepMsInterruptible(total_ms: u64) void {
     var elapsed: u64 = 0;
     const chunk_ms: u64 = 1000;
     while (elapsed < total_ms) {
+        touchMainAlive();
         if (!platform.isRunning()) return;
         const remaining = total_ms - elapsed;
         const step: u64 = if (remaining < chunk_ms) remaining else chunk_ms;
@@ -728,6 +754,7 @@ pub fn run() !void {
     // before the licence was activated comes online within seconds of it.
     const license_retry_ms: u64 = 30 * 1000;
     while (platform.isRunning()) {
+        touchMainAlive();
         const connect_start_ms = std.time.milliTimestamp();
         connectAndRun(url.host, url.port, url.path, url.tls) catch |err| {
             if (g_license_error.swap(false, .seq_cst)) {
@@ -775,11 +802,18 @@ fn connectAndRun(host: []const u8, port: u16, path: []const u8, use_tls: bool) !
         if (list.addrs.len == 0) return error.UnknownHostName;
         break :blk list.addrs[0];
     };
+    touchMainAlive();
     const tcp_stream = std.net.tcpConnectToAddress(addr) catch |err| {
         std.log.debug("tcpConnectToAddress error: {any}", .{err});
         return err;
     };
     std.log.debug("TCP connected", .{});
+    touchMainAlive();
+    // Bound the TLS and WebSocket handshakes: a server that accepts and then
+    // never answers must not hold the connect path (the tighter read timeout
+    // for the main loop is set further down).
+    _ = setSocketRecvTimeout(tcp_stream, 30000);
+    _ = setSocketSendTimeout(tcp_stream, 15000);
     // Set once the globals are published at hello time; the teardown uses it
     // to tell "handshake never completed" (fd still ours, must close) apart
     // from "published, then closed by the watchdog" (fd may be recycled).
@@ -1140,6 +1174,7 @@ fn connectAndRun(host: []const u8, port: u16, path: []const u8, use_tls: bool) !
     // Main loop
     var running = true;
     while (platform.isRunning()) {
+        touchMainAlive();
         // On Linux the SSL mutex is also held by SSL_read. Poll for readability
         // before reading so the mutex is not held while waiting for inbound
         // traffic. This allows background threads (e.g. the iperf3 server_ready
@@ -1373,7 +1408,7 @@ pub fn sendJson(msg: []const u8) void {
 pub fn closeTcpStream() void {
     g_send_mutex.lock();
     defer g_send_mutex.unlock();
-    closeSocketForReconnect();
+    closeSocketForReconnect(.release);
     if (builtin.os.tag == .linux and g_ssl != null) {
         _ = c.SSL_shutdown(g_ssl.?);
         c.SSL_free(g_ssl.?);
@@ -1385,23 +1420,31 @@ pub fn closeTcpStream() void {
     }
 }
 
-// Close only the underlying TCP socket, without taking g_send_mutex. This is
-// used by the watchdog to break a stuck read loop (e.g. a half-open connection
-// on Windows where overlapped WSARecv ignores SO_RCVTIMEO). The read loop will
-// then return an error and the connectAndRun defer block will clean up SSL/TLS
-// state and the local stream copy.
-fn closeSocketForReconnect() void {
+const SocketClose = enum { shutdown_only, release };
+
+// Break the connection without taking g_send_mutex. This is used by the
+// watchdog to end a stuck read loop (e.g. a half-open connection on Windows
+// where overlapped WSARecv ignores SO_RCVTIMEO). The read loop then returns an
+// error and the connectAndRun defer block cleans up SSL/TLS state and closes
+// the socket.
+//
+// .shutdown_only (the watchdog): on Linux the socket is shut down but NOT
+// closed. Every thread blocked in SSL_read/SSL_write wakes with an error, and
+// any later read or write on it fails at once, while the fd number stays ours.
+// Closing it here would let another thread (an MTR or iperf3 run) get the
+// same fd number for a new socket, and the main loop's next SSL_read would
+// read from that socket instead.
+// Windows still closes the handle: that is what cancels the overlapped read.
+// .release: the socket is shut down and closed (the probe is stopping).
+fn closeSocketForReconnect(mode: SocketClose) void {
     g_socket_mutex.lock();
     defer g_socket_mutex.unlock();
     if (g_tcp_stream) |s| {
-        // shutdown() first: any thread blocked in SSL_read/SSL_write (or a
-        // raw recv/send) wakes immediately with an error while the fd number
-        // is still ours, so nothing can be reassigned that fd and then get
-        // closed from under it. close() alone leaves that fd-reuse race.
         if (builtin.os.tag == .windows) {
             _ = std.os.windows.ws2_32.shutdown(s.handle, std.os.windows.ws2_32.SD_BOTH);
         } else {
             std.posix.shutdown(s.handle, .both) catch {};
+            if (mode == .shutdown_only) return;
         }
         s.close();
         g_tcp_stream = null;

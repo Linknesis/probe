@@ -901,6 +901,20 @@ fn nextGenerationLocked(test_id: []const u8) u64 {
 fn registerActiveTest(test_id: []const u8) ?u64 {
     const id_copy = g_allocator.dupe(u8, test_id) catch return null;
     g_mutex.lock();
+    // A run of the same test still registered (two starts sent close
+    // together, the second before the first run had registered): the newer
+    // run replaces it, so only one run reports under the test's id.
+    var i: usize = 0;
+    while (i < g_running.items.len) {
+        const it = g_running.items[i];
+        if (std.mem.eql(u8, it.id, test_id)) {
+            std.log.warn("MTR {s}: a newer run replaces one still running", .{test_id});
+            _ = g_running.orderedRemove(i);
+            g_allocator.free(it.id);
+            continue;
+        }
+        i += 1;
+    }
     const generation = nextGenerationLocked(test_id);
     g_running.append(g_allocator, .{ .id = id_copy, .active = true, .generation = generation }) catch {
         g_mutex.unlock();
@@ -1424,7 +1438,11 @@ fn finishRun(test_id: []const u8, generation: u64) void {
 // Every cycle sends one probe to every hop at once, then collects replies
 // until each hop has answered or MTR_PROBE_TIMEOUT_MS has passed since the
 // last probe went out. A router that never answers therefore costs one
-// timeout per cycle in total, not one timeout per silent hop.
+// timeout per cycle in total, not one timeout per silent hop, and once only
+// hops that have never answered in this run are still outstanding, the wait
+// ends after the interval (at least a second): a 1-second MTR over a path
+// with silent routers keeps a 1-second pace, while a hop that starts
+// answering again (a target back after an outage) is still heard.
 //
 // Each backend (OS x protocol x address family) only implements how a probe
 // is sent and how a reply is matched back to its probe:
@@ -1439,6 +1457,51 @@ fn finishRun(test_id: []const u8, generation: u64) void {
 // The slots slice is indexed by hop number.
 
 const MTR_PROBE_TIMEOUT_MS: i64 = 5000;
+
+/// While the network is down every probe of every cycle fails to send: log
+/// it at most once every 10 seconds instead of once per hop per cycle.
+var g_send_err_logged_ms = std.atomic.Value(i64).init(0);
+fn logSendError(err: anyerror) void {
+    const now = std.time.milliTimestamp();
+    const last = g_send_err_logged_ms.load(.monotonic);
+    if (now - last < 10_000 and now >= last) return;
+    if (g_send_err_logged_ms.cmpxchgStrong(last, now, .monotonic, .monotonic) != null) return;
+    std.log.err("MTR sendto error: {any} (repeats are logged at most every 10 s)", .{err});
+}
+
+/// When a cycle stops waiting for replies, given when its last probe went
+/// out. A reply lost on a hop that normally answers must not slow the test
+/// down: the wait lasts until the next cycle is due, or three times the
+/// recent highest reply time plus 500 ms after the last probe if that is
+/// later (a slow link, e.g. satellite, still gets the time its replies need).
+/// At least min_wait_ms and at most MTR_PROBE_TIMEOUT_MS after the last
+/// probe. min_wait_ms is MTR_MIN_WAIT_MS, or MTR_LATE_WAIT_MS right after a
+/// cycle in which the farthest hop that answers lost its reply: replies
+/// arriving after the deadline are discarded, so the longer wait lets a path
+/// whose delay suddenly rose past the next cycle (bufferbloat) show its real
+/// delay instead of reading as 100% loss.
+fn cycleDeadlineMs(cycle_start_ms: i64, last_send_ms: i64, interval_sec: i64, recent_max_rtt_ms: u64, min_wait_ms: i64) i64 {
+    const rtt: i64 = @intCast(@min(recent_max_rtt_ms, 60_000));
+    const next_cycle = cycle_start_ms + @max(interval_sec, 0) * 1000 - 10;
+    const want = @max(next_cycle, last_send_ms + 3 * rtt + 500);
+    return std.math.clamp(want, last_send_ms + min_wait_ms, last_send_ms + MTR_PROBE_TIMEOUT_MS);
+}
+const MTR_MIN_WAIT_MS: i64 = 500;
+const MTR_LATE_WAIT_MS: i64 = 2000;
+
+test "cycleDeadlineMs" {
+    // 1-s MTR on a 50 ms path: wait until the next cycle is due.
+    try std.testing.expectEqual(@as(i64, 990), cycleDeadlineMs(0, 20, 1, 50, MTR_MIN_WAIT_MS));
+    // After the farthest answering hop lost its reply: at least 2 s.
+    try std.testing.expectEqual(@as(i64, 2020), cycleDeadlineMs(0, 20, 1, 50, MTR_LATE_WAIT_MS));
+    // A slow path gets 3 x RTT + 500 ms after the last probe.
+    try std.testing.expectEqual(@as(i64, 2920), cycleDeadlineMs(0, 20, 1, 800, MTR_MIN_WAIT_MS));
+    // A late batch still listens at least 500 ms.
+    try std.testing.expectEqual(@as(i64, 1400), cycleDeadlineMs(0, 900, 1, 0, MTR_MIN_WAIT_MS));
+    // A 10-s MTR waits at most 5 s after the last probe.
+    try std.testing.expectEqual(@as(i64, 5020), cycleDeadlineMs(0, 20, 10, 50, MTR_MIN_WAIT_MS));
+    try std.testing.expectEqual(@as(i64, 5020), cycleDeadlineMs(0, 20, 1, 1_000_000, MTR_MIN_WAIT_MS));
+}
 const MTR_WAIT_SLICE_MS: i64 = 200;
 
 fn MtrSlot(comptime Data: type) type {
@@ -1451,6 +1514,9 @@ fn MtrSlot(comptime Data: type) type {
         is_target: bool = false,
         // Settled without a usable reply (counted as lost, not waited for).
         lost: bool = false,
+        // Not sent because nothing of this cycle could be sent (the host has
+        // no network): counted as sent and lost, so the outage shows as loss.
+        send_failed: bool = false,
         latency_ms: u64 = 0,
         ip: ?[]u8 = null, // page_allocator, owned by the slot until taken
         data: Data = .{},
@@ -1483,6 +1549,7 @@ fn MtrSlot(comptime Data: type) type {
             self.sent = false;
             self.done = false;
             self.lost = false;
+            self.send_failed = false;
             self.is_target = false;
             self.latency_ms = 0;
         }
@@ -1499,6 +1566,23 @@ fn lowestTargetHop(comptime S: type, slots: []const S) ?u16 {
 
 /// True once every probe of the batch that can still matter has its reply:
 /// probes past a hop that already reached the target never will be reported.
+/// Like batchSettled, but a probe to a hop that has never answered in this
+/// run (two cycles or more) does not count as outstanding.
+fn batchSettledButSilent(comptime S: type, batch: []const S, cutoff: ?u16, stats: *const HopStats) bool {
+    for (batch) |s| {
+        if (!s.sent or s.done) continue;
+        if (cutoff) |c| if (s.hop > c) continue;
+        if (hopIsSilent(stats, s.hop)) continue;
+        return false;
+    }
+    return true;
+}
+
+fn hopIsSilent(stats: *const HopStats, hop: u16) bool {
+    if (hop >= stats.sent.items.len or hop >= stats.latencies.items.len) return false;
+    return stats.sent.items[hop] >= 2 and stats.latencies.items[hop].items.len == 0;
+}
+
 fn batchSettled(comptime S: type, batch: []const S, cutoff: ?u16) bool {
     for (batch) |s| {
         if (!s.sent or s.done) continue;
@@ -1695,6 +1779,12 @@ fn runParallelCycles(
 
     var reached_target = false;
     var first_reached_hop: u16 = 0;
+    // Highest reply time of recent cycles (decays by 10% a cycle), used to
+    // decide how long a lost reply is waited for.
+    var recent_max_rtt_ms: u64 = 0;
+    // The farthest hop that answers lost its reply in the previous cycle
+    // (see cycleDeadlineMs).
+    var farthest_lost = false;
 
     var cycle: i64 = 0;
     while (counts == 0 or cycle < counts) : (cycle += 1) {
@@ -1708,6 +1798,7 @@ fn runParallelCycles(
         // Once the target has answered, later cycles stop at its hop.
         const limit: u16 = if (reached_target) first_reached_hop else max_ttl;
         var aborted = false;
+        var any_sent = false;
         var hop: u16 = first_ttl;
         while (hop <= limit) {
             const batch_start = hop;
@@ -1720,6 +1811,7 @@ fn runParallelCycles(
                 s.seq = @intCast(@mod(@as(u64, @intCast(cycle)) * 256 + hop, 65536));
                 if (b.send(s)) {
                     s.sent = true;
+                    any_sent = true;
                     last_send_ms = s.start_ms;
                     // Read what has already arrived: on Windows a send can
                     // take tens of milliseconds, and a reply left queued
@@ -1730,7 +1822,11 @@ fn runParallelCycles(
             }
             const batch = slots[batch_start..hop];
             if (last_send_ms != 0) {
-                const deadline = last_send_ms + MTR_PROBE_TIMEOUT_MS;
+                const deadline = cycleDeadlineMs(cycle_start, last_send_ms, interval_sec, recent_max_rtt_ms, if (farthest_lost) MTR_LATE_WAIT_MS else MTR_MIN_WAIT_MS);
+                // Only silent hops left: stop when the next cycle is due (but
+                // listen at least 300 ms after the last probe), so a 1-second
+                // MTR over silent routers keeps a 1-second pace.
+                const silent_deadline = @max(last_send_ms + 300, cycle_start + @min(MTR_PROBE_TIMEOUT_MS, @max(1000, interval_sec * 1000)) - 10);
                 while (true) {
                     if (!isTestActive(test_id, generation)) {
                         aborted = true;
@@ -1739,7 +1835,11 @@ fn runParallelCycles(
                     if (batchSettled(S, batch, lowestTargetHop(S, slots))) break;
                     const now = std.time.milliTimestamp();
                     if (now >= deadline) break;
-                    b.poll(slots, @min(deadline - now, MTR_WAIT_SLICE_MS));
+                    if (now >= silent_deadline and batchSettledButSilent(S, batch, lowestTargetHop(S, slots), &stats)) break;
+                    // Wake at the silent deadline too, not only every 200 ms
+                    // slice, so the cycle ends on time.
+                    const wake_at = if (now < silent_deadline) @min(silent_deadline, deadline) else deadline;
+                    b.poll(slots, @max(1, @min(wake_at - now, MTR_WAIT_SLICE_MS)));
                 }
             }
             if (aborted) break;
@@ -1749,21 +1849,50 @@ fn runParallelCycles(
         b.endCycle(slots);
         // A stopped or superseded run sends nothing more.
         if (aborted) break;
+        // Not one probe of this cycle could be sent (the network is down:
+        // sendto fails with "network unreachable"). The cycle still counts,
+        // as a cycle with no reply at any hop, so a network outage shows
+        // in the results as loss.
+        if (!any_sent) {
+            var fh: u16 = first_ttl;
+            while (fh <= limit) : (fh += 1) slots[fh].send_failed = true;
+        }
 
-        if (!reached_target) {
-            if (lowestTargetHop(S, slots)) |t| {
+        if (lowestTargetHop(S, slots)) |t| {
+            if (!reached_target) {
                 reached_target = true;
                 first_reached_hop = t;
                 std.log.info("MTR reached target at hop={d}", .{t});
+            } else if (t < first_reached_hop) {
+                // The first cycle sends every TTL at once, so the target
+                // receives a burst of probes and its ICMP rate limit can drop
+                // the reply of the nearest one: the target then first shows
+                // up further out, and probing that far forever would send it
+                // several probes per cycle (more rate-limited replies, false
+                // loss). The hops past it are no longer probed or reported.
+                first_reached_hop = t;
+                std.log.info("MTR target is closer, now at hop={d}", .{t});
+            }
+        } else if (reached_target) {
+            // The target's hop answered as a router (Time Exceeded): the
+            // path got longer. Probe out to max_ttl again from the next
+            // cycle, or the new target hop would never be found.
+            const ts = &slots[first_reached_hop];
+            if (ts.done and !ts.lost and !ts.is_target) {
+                std.log.info("MTR path got longer (hop={d} is now a router), probing further", .{first_reached_hop});
+                stats.reached.items[first_reached_hop] = false;
+                reached_target = false;
+                first_reached_hop = 0;
             }
         }
         const report_limit: u16 = @min(limit, if (reached_target) first_reached_hop else max_ttl);
 
         // Fold this cycle's probes into the running per-hop statistics.
+        recent_max_rtt_ms = recent_max_rtt_ms - recent_max_rtt_ms / 10;
         var h: u16 = first_ttl;
         while (h <= report_limit) : (h += 1) {
             const s = &slots[h];
-            if (!s.sent) continue;
+            if (!s.sent and !s.send_failed) continue;
             stats.sent.items[h] += 1;
             if (!s.done or s.lost) continue;
             if (s.ip) |ip| {
@@ -1772,8 +1901,22 @@ fn runParallelCycles(
                 s.ip = null;
             }
             stats.latencies.items[h].append(pa, s.latency_ms) catch {};
+            if (s.latency_ms > recent_max_rtt_ms) recent_max_rtt_ms = s.latency_ms;
             if (s.is_target) stats.reached.items[h] = true;
         }
+        // Farthest hop that has answered (this cycle or before): did its
+        // probe of this cycle go unanswered?
+        farthest_lost = blk: {
+            var fh: u16 = report_limit;
+            while (fh >= first_ttl) : (fh -= 1) {
+                if (stats.latencies.items[fh].items.len > 0) {
+                    const fs = &slots[fh];
+                    break :blk (fs.sent or fs.send_failed) and (!fs.done or fs.lost);
+                }
+                if (fh == 0) break;
+            }
+            break :blk false;
+        };
 
         if (!no_dns) {
             var ips: [256][]const u8 = undefined;
@@ -1796,7 +1939,7 @@ fn runParallelCycles(
         }
         h = first_ttl;
         while (h <= report_limit) : (h += 1) {
-            if (!slots[h].sent) continue;
+            if (!slots[h].sent and !slots[h].send_failed) continue;
             const ip = stats.ips.items[h];
             const host: ?[]const u8 = if (no_dns or ip == null) null else ptr_cache.get(ip.?);
             const hop_json = buildHopJson(pa, @intCast(h), ip, stats.latencies.items[h].items, stats.sent.items[h], host, stats.reached.items[h]) catch continue;
@@ -1903,7 +2046,7 @@ fn LinuxIcmpBackend(comptime v6: bool) type {
             if (!setLinuxHopLimit(self.sock, v6, s.hop)) return false;
             s.start_ms = std.time.milliTimestamp();
             const n = std.posix.sendto(self.sock, payload, 0, &self.addr.any, self.addr.getOsSockLen()) catch |err| {
-                std.log.err("MTR sendto error: {any}", .{err});
+                logSendError(err);
                 return false;
             };
             return n == payload.len;
@@ -3391,4 +3534,30 @@ test "MTR port blocks: concurrent runs get disjoint blocks, released blocks are 
     releasePortBlock(again);
     for (got, 0..) |b, i| if (i != 7) releasePortBlock(b);
     for (g_port_blocks_used) |used| try testing.expect(!used);
+}
+
+test "batchSettledButSilent: only hops that never answered are not waited for" {
+    const A = std.testing.allocator;
+    var stats = try HopStats.init(A, 10);
+    defer stats.deinit(A);
+    const S = MtrSlot(struct {});
+    var slots: [4]S = .{ .{}, .{}, .{}, .{} };
+    for (&slots, 0..) |*s, i| {
+        s.hop = @intCast(i);
+        s.sent = true;
+    }
+    slots[0].sent = false;
+    slots[1].done = true; // answered this cycle
+    // Hop 2 never answered in two earlier cycles; hop 3 answered before.
+    stats.sent.items[2] = 2;
+    stats.sent.items[3] = 2;
+    try stats.latencies.items[3].append(A, 12);
+    try std.testing.expect(!batchSettled(S, slots[0..], null));
+    try std.testing.expect(!batchSettledButSilent(S, slots[0..], null, &stats));
+    slots[3].done = true;
+    try std.testing.expect(!batchSettled(S, slots[0..], null));
+    try std.testing.expect(batchSettledButSilent(S, slots[0..], null, &stats));
+    // One cycle without an answer is not yet "silent".
+    stats.sent.items[2] = 1;
+    try std.testing.expect(!batchSettledButSilent(S, slots[0..], null, &stats));
 }

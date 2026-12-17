@@ -15,6 +15,21 @@ var g_force_update: bool = false;
 var g_update_state: ?UpdateState = null;
 var g_update_mutex: std.Thread.Mutex = .{};
 var g_url_update_in_progress = std.atomic.Value(bool).init(false);
+// A failed or dropped update is tried again by the update-check thread at
+// this time (unix seconds; 0 = none), after a delay that doubles from 2
+// minutes up to the hourly check, so a download that failed (e.g. while the
+// Core was restarting) does not wait for the next hourly check.
+var g_update_retry_at = std.atomic.Value(i64).init(0);
+var g_update_retry_delay = std.atomic.Value(i64).init(0);
+
+fn armUpdateRetry() void {
+    var delay = g_update_retry_delay.load(.seq_cst);
+    delay = if (delay <= 0) 120 else @min(delay * 2, CHECK_INTERVAL_SEC);
+    g_update_retry_delay.store(delay, .seq_cst);
+    const jitter: i64 = @intCast(std.crypto.random.intRangeAtMost(u32, 0, 60));
+    g_update_retry_at.store(std.time.timestamp() + delay + jitter, .seq_cst);
+    std.log.info("Probe update will be tried again in about {d} s", .{delay});
+}
 
 const UpdateState = struct {
     file: std.fs.File,
@@ -203,6 +218,8 @@ pub fn handleUpdateStart(parsed: std.json.Value) !void {
     if (url_update) {
         if (g_url_update_in_progress.swap(true, .seq_cst)) {
             std.log.warn("URL update already in progress, ignoring new update_start", .{});
+            // In case the one in progress fails.
+            armUpdateRetry();
             g_allocator.free(temp_path);
             g_allocator.free(target_path);
             return;
@@ -317,6 +334,7 @@ fn urlUpdateThread(ctx: *UrlUpdateCtx) void {
     }
     downloadUrlUpdate(ctx.temp_path, ctx.expected_size, ctx.expected_sha256) catch |err| {
         std.log.err("URL update download failed: {any}", .{err});
+        armUpdateRetry();
         return;
     };
     std.log.info("Probe update received and verified, applying from {s} to {s}", .{ ctx.temp_path, ctx.target_path });
@@ -327,10 +345,12 @@ fn urlUpdateThread(ctx: *UrlUpdateCtx) void {
     if (builtin.os.tag == .windows) {
         applyWindowsUpdate(ctx.temp_path, ctx.target_path) catch |err| {
             std.log.err("Failed to apply Windows URL update: {any}", .{err});
+            armUpdateRetry();
         };
     } else {
         applyLinuxUpdate(ctx.temp_path, ctx.target_path) catch |err| {
             std.log.err("Failed to apply Linux URL update: {any}", .{err});
+            armUpdateRetry();
         };
     }
 }
@@ -981,11 +1001,14 @@ fn updateCheckThread() void {
         saveApiPort(port);
         const now = std.time.timestamp();
         const stable = ws.stableSeconds() >= STABLE_FOR_CHECK_SEC;
+        const retry_at = g_update_retry_at.load(.seq_cst);
+        const retry_due = retry_at != 0 and now >= retry_at;
         const due = if (stable)
             now - last_check >= CHECK_INTERVAL_SEC
         else
             now - last_check >= CHECK_TROUBLE_INTERVAL_SEC and now - last_trouble_check >= CHECK_TROUBLE_INTERVAL_SEC;
-        if (!due) continue;
+        if (!due and !retry_due) continue;
+        if (retry_due) g_update_retry_at.store(0, .seq_cst);
         last_check = now;
         if (!stable) last_trouble_check = now;
         httpUpdateCheck();
@@ -1030,12 +1053,19 @@ fn httpUpdateCheck() void {
     @memcpy(&sha, info.sha256[0..64]);
     downloadUrlUpdate(temp_path, @intCast(info.size), sha) catch |err| {
         std.log.err("HTTP update download failed: {any}", .{err});
+        armUpdateRetry();
         return;
     };
     beginTrial(info.version);
     if (builtin.os.tag == .windows) {
-        applyWindowsUpdate(temp_path, self_path) catch |err| std.log.err("Failed to apply update: {any}", .{err});
+        applyWindowsUpdate(temp_path, self_path) catch |err| {
+            std.log.err("Failed to apply update: {any}", .{err});
+            armUpdateRetry();
+        };
     } else {
-        applyLinuxUpdate(temp_path, self_path) catch |err| std.log.err("Failed to apply update: {any}", .{err});
+        applyLinuxUpdate(temp_path, self_path) catch |err| {
+            std.log.err("Failed to apply update: {any}", .{err});
+            armUpdateRetry();
+        };
     }
 }

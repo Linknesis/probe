@@ -133,6 +133,10 @@ fn discoverAddress(allocator: std.mem.Allocator, version: IpVersion, services: [
     var last_err: anyerror = error.NoReflectionService;
 
     for (services) |service| {
+        // Each service can take a full TCP connect timeout (about 2 minutes)
+        // when port 80 is silently filtered: keep the stall watchdog fed
+        // (IPv4 runs on the main thread; IPv6 on its own).
+        if (version == .ipv4) @import("wss_client.zig").touchMainAlive();
         const body = fetchHttpText(allocator, service.host, service.path) catch |err| {
             debug.debug("IP discovery service {s}{s} failed: {any}", .{ service.host, service.path, err });
             last_err = err;

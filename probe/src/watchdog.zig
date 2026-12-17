@@ -1,6 +1,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("platform.zig");
+const wss_client = @import("wss_client.zig");
+
+// How long the connection loop may go without progress before the systemd
+// watchdog is no longer told the probe is alive.
+const MAIN_LOOP_STALL_MS: i64 = 10 * 60 * 1000;
 
 // --- Linux: systemd's native sd_notify watchdog ---
 //
@@ -120,8 +125,20 @@ pub fn watchdogLoop() void {
     }
 
     if (g_notify_socket == null) return;
+    var stall_logged = false;
     while (platform.isRunning()) {
-        notify("WATCHDOG=1\n");
+        // Report the probe alive only while its connection loop is moving
+        // (it ticks at least once a second). If that loop is stuck, systemd
+        // restarts the probe after WatchdogSec instead of leaving it hung.
+        const alive_ms = wss_client.mainAliveMs();
+        const stalled_ms = wss_client.monotonicMs() - alive_ms;
+        if (alive_ms == 0 or stalled_ms < MAIN_LOOP_STALL_MS) {
+            notify("WATCHDOG=1\n");
+            stall_logged = false;
+        } else if (!stall_logged) {
+            std.log.err("Connection loop stuck for {d}s, letting systemd restart the probe", .{@divTrunc(stalled_ms, 1000)});
+            stall_logged = true;
+        }
         std.Thread.sleep(g_ping_interval_ns);
     }
 }

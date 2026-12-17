@@ -15,6 +15,20 @@ SERVICE_GROUP="linknesis"
 BIN_URL="https://linknesis.com/linknesis-probe"
 # SHA-256 of every genuine released Linux probe binary (one "sha256  version" per line).
 CHECKSUMS_URL="https://linknesis.com/probe-checksums.txt"
+
+# Downloads retry on network errors, and a file is only put in place once it
+# has arrived whole.
+CURL_RETRY=(--retry 3 --retry-delay 2 --connect-timeout 10)
+download() {
+    local tmp
+    tmp="$(mktemp "$2.XXXXXX")" || return 1
+    if curl -fsSL "${CURL_RETRY[@]}" "$1" -o "$tmp"; then
+        chmod 644 "$tmp" && mv -f "$tmp" "$2"
+    else
+        rm -f "$tmp"
+        return 1
+    fi
+}
 IPERF3_URL="https://linknesis.com/iperf3-linux-x86_64"
 LICENSE_URL="https://linknesis.com/LICENSE-THIRD-PARTY.txt"
 IPERF3_LICENSE_URL="https://linknesis.com/iperf3_license.txt"
@@ -184,10 +198,12 @@ CORE_HOST="${CORE_HOST#[}"; CORE_HOST="${CORE_HOST%]}"
 case "$CORE_HOST" in *:*) CORE_URL_HOST="[$CORE_HOST]" ;; *) CORE_URL_HOST="$CORE_HOST" ;; esac
 FROM_CORE=0
 if [[ "$CORE_API_PORT" =~ ^[0-9]{1,5}$ ]] && command -v sha256sum >/dev/null 2>&1 \
-   && curl -fsS --connect-timeout 10 --max-time 120 -o "$STAGED_BIN" \
+   && curl -fsS "${CURL_RETRY[@]}" --max-time 120 -o "$STAGED_BIN" \
         "http://${CORE_URL_HOST}:${CORE_API_PORT}/api/probe-update/linux/x86_64?hash=${PROBE_HASH}" 2>/dev/null; then
     CORE_BIN_SHA="$(sha256sum "$STAGED_BIN" | awk '{print $1}')"
-    if curl -fsSL --max-time 30 "$CHECKSUMS_URL" 2>/dev/null | awk '{print $1}' | grep -qx "$CORE_BIN_SHA"; then
+    if ! CHECKSUMS="$(curl -fsSL "${CURL_RETRY[@]}" --max-time 30 "$CHECKSUMS_URL" 2>/dev/null)"; then
+        echo "WARNING: could not download the list of release checksums; downloading the probe from linknesis.com instead." >&2
+    elif printf '%s\n' "$CHECKSUMS" | awk '{print $1}' | grep -qx "$CORE_BIN_SHA"; then
         FROM_CORE=1
         echo "Using the probe build bundled with the Core (checksum verified)."
     else
@@ -195,7 +211,7 @@ if [[ "$CORE_API_PORT" =~ ^[0-9]{1,5}$ ]] && command -v sha256sum >/dev/null 2>&
     fi
 fi
 if [ "$FROM_CORE" -ne 1 ]; then
-    curl -fsSL "$BIN_URL" -o "$STAGED_BIN"
+    curl -fsSL "${CURL_RETRY[@]}" "$BIN_URL" -o "$STAGED_BIN"
 fi
 chmod 755 "$STAGED_BIN"
 
@@ -279,25 +295,25 @@ mv -f "$STAGED_BIN" "$INSTALL_DIR/linknesis-probe"
 # A static iperf3 build is bundled: some distributions ship versions too old
 # for the options the probe uses (RHEL 9 and derivatives ship 3.9).
 echo "=== Downloading iperf3 ==="
-curl -fsSL "$IPERF3_URL" -o "$INSTALL_DIR/iperf3"
+download "$IPERF3_URL" "$INSTALL_DIR/iperf3"
 chmod +x "$INSTALL_DIR/iperf3"
 
 echo "=== Downloading third-party licenses ==="
-curl -fsSL "$LICENSE_URL" -o "$INSTALL_DIR/LICENSE-THIRD-PARTY.txt" 2>/dev/null || {
+download "$LICENSE_URL" "$INSTALL_DIR/LICENSE-THIRD-PARTY.txt" 2>/dev/null || {
     echo "WARNING: Could not download LICENSE-THIRD-PARTY.txt; the probe binary is installed." >&2
 }
-curl -fsSL "$IPERF3_LICENSE_URL" -o "$INSTALL_DIR/iperf3_license.txt" 2>/dev/null || {
+download "$IPERF3_LICENSE_URL" "$INSTALL_DIR/iperf3_license.txt" 2>/dev/null || {
     echo "WARNING: Could not download iperf3_license.txt; the probe binary is installed." >&2
 }
 
 if [ "$MULTI_INSTANCE" -eq 0 ]; then
     echo "=== Installing update helper ==="
-    curl -fsSL "$UPDATE_SCRIPT_URL" -o "$INSTALL_DIR/update-probe.sh" 2>/dev/null || {
+    download "$UPDATE_SCRIPT_URL" "$INSTALL_DIR/update-probe.sh" 2>/dev/null || {
         echo "WARNING: Could not download update helper from $UPDATE_SCRIPT_URL" >&2
     }
     chmod +x "$INSTALL_DIR/update-probe.sh" 2>/dev/null || true
 
-    curl -fsSL "$UPDATE_SERVICE_URL" -o "/etc/systemd/system/linknesis-probe-update.service" 2>/dev/null || {
+    download "$UPDATE_SERVICE_URL" "/etc/systemd/system/linknesis-probe-update.service" 2>/dev/null || {
         echo "WARNING: Could not download update service from $UPDATE_SERVICE_URL" >&2
     }
 fi
